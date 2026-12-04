@@ -1,164 +1,105 @@
-"""Rank the games most likely to reach 100,000 visits in 30 days.
+import json, math, os
 
-Idea: a game's future daily rate is its current smoothed daily level
-times a growth multiplier. The multiplier's distribution depends on the
-shape of the last two weeks (steady climb, fresh launch, one-day spike,
-flat) and on how the whole platform is drifting that week. A game is
-picked when the chance its multiplier covers the gap to 100,000 clears
-a bar set for the week's kind; when no game clears it, the answer is
-an empty list.
-"""
-import json
-import math
-import os
-import statistics
-
-IN_DIR = os.environ.get("RADAR_IN", "/input")
-OUT_DIR = os.environ.get("RADAR_OUT", "/output")
-
-# (mean, sd) of log future-multiplier, by week kind and slope band.
-# Fitted on the kit's practice snapshots from each game's realised
-# 30-day outcome divided by its smoothed level.
-MU = {
-    "none": {"neg": (-0.41, 0.50), "low": (0.02, 0.46), "mid": (-0.50, 0.60),
-             "high": (-0.61, 0.80), "vhigh": (-1.50, 0.70)},
-    "quiet": {"neg": (-0.40, 0.59), "low": (0.47, 0.58), "mid": (0.73, 0.59),
-              "high": (-1.00, 0.80), "vhigh": (-1.50, 0.70)},
-    "normal": {"neg": (-0.30, 0.79), "low": (0.50, 0.57), "mid": (1.05, 0.67),
-               "high": (-0.30, 1.00), "vhigh": (-1.50, 0.70)},
-    "viral": {"neg": (-0.08, 0.93), "low": (0.61, 0.83), "mid": (1.23, 0.94),
-              "high": (1.74, 1.03), "vhigh": (-1.50, 0.70)},
-}
-# Fresh launches (few nonzero days): judged by recent level only, with a
-# wide spread because some launches explode and most fade.
-LAUNCH = {"none": (-0.40, 0.59), "quiet": (-0.09, 0.83),
-          "normal": (-0.01, 1.06), "viral": (0.25, 1.30)}
-BAR = {"none": 0.55, "quiet": 0.18, "normal": 0.20, "viral": 0.12}
-CAP = {"none": 2, "quiet": 2, "normal": 6, "viral": 10}
+# Steady-climb picker: rank under-25k games by whether their plausible
+# future daily rate can cover the gap to 100k visits over 30 days.
+# A game's coverage is its robust current level times a growth
+# multiplier, divided by the daily rate it needs. Level and growth are
+# read off median-smoothed daily counts using medians, so a one-day
+# spike cannot inflate either; histories dominated by one day are
+# rejected outright. Age over 60 days never broke out in practice.
+# Very young games are judged by recent level alone (a slope fitted
+# to mostly zeros means nothing) and only ever fill leftover slots.
+# Whole-platform drift sets the week kind and the pick count, and a
+# flat week returns an empty list -- the correct answer when nothing
+# breaks out. Favorites and session length are only a small tie-break.
+DRIFT_EMPTY = 0.10
+AGE_MAX = 60
+SPIKE_GATE = 4.5
+GROW_CAP = 0.35
+MULT_CAP = 20.0
+LAUNCH_MIN = 0.15
+LAUNCH_MULT = 2.5
+T_LAUNCH = 0.6
+MAX_LAUNCH = 3
 
 
-def kind_of(drift):
-    if drift < 0.08:
-        return "none"
-    if drift < 0.30:
-        return "quiet"
-    if drift < 0.70:
-        return "normal"
-    return "viral"
+def med3(a):
+    return [sorted(a[max(0, i - 1):i + 2])[len(a[max(0, i - 1):i + 2]) // 2]
+            for i in range(len(a))]
 
 
-def smooth(d):
-    return [statistics.median(d[max(0, i - 1):min(len(d), i + 2)])
-            for i in range(len(d))]
+def median(a):
+    a = sorted(a)
+    n = len(a)
+    return a[n // 2] if n % 2 else (a[n // 2 - 1] + a[n // 2]) / 2
 
 
-def slope_of(s):
-    ys = [math.log(max(x, 1)) for x in s[-7:]]
-    n = len(ys)
-    mx = (n - 1) / 2.0
-    my = sum(ys) / n
-    den = sum((i - mx) ** 2 for i in range(n))
-    if den == 0:
-        return 0.0
-    return sum((i - mx) * (y - my) for i, y in enumerate(ys)) / den
-
-
-def band(slope):
-    if slope < 0.02:
-        return "neg"
-    if slope < 0.10:
-        return "low"
-    if slope < 0.20:
-        return "mid"
-    if slope < 0.35:
-        return "high"
-    return "vhigh"
-
-
-def chance(need, level, mu, sd):
-    if level <= 0 or need <= 0:
-        return 0.0
-    ratio = need / level
-    z = (math.log(ratio) - mu) / (sd * math.sqrt(2.0))
-    p = 0.5 * math.erfc(z)
-    # A level that already nearly covers the gap is a peak-day spike, not
-    # a sustainable rate: in the practice data no game with ratio under
-    # 1.5 broke out, so discount those hard.
-    if ratio < 1.5:
-        p *= 0.1
-    elif ratio < 2.0:
-        p *= 0.6
-    return p
-
-
-def score_game(g, kind):
+def scores(g):
     d = g["daily_visits"]
-    visits = g["visits"]
-    age = g["days_since_release"]
-    if age > 60 or visits >= 25000:
-        return 0.0
-    need = (100000 - visits) / 30.0
-    nz = sum(1 for x in d if x > 0)
-    if nz == 0:
-        return 0.0
-    fav = g["favorites"] / visits if visits else 0.0
-    sess = g["avg_session_min"]
-    # Small staying-power nudge, never the main signal.
-    nudge = max(-0.08, min(0.08, 0.25 * (fav - 0.07)))
-    nudge += max(-0.05, min(0.05, 0.005 * (sess - 15.0)))
-    if age <= 6 or nz <= 5:
-        nzvals = [x for x in d if x > 0]
-        level = nzvals[-1]
-        # Momentum inside the launch: a launch still climbing day to day
-        # keeps growing; one whose best day is already behind it fades.
-        if len(nzvals) >= 2 and nzvals[0] > 0:
-            lslope = math.log(nzvals[-1] / nzvals[0]) / (len(nzvals) - 1)
-        else:
-            lslope = 0.0
-        mu, sd = LAUNCH[kind]
-        # One day-to-day jump is mostly noise; a climb sustained over
-        # several days is real momentum, so scale the bonus by history.
-        mu += max(-1.0, min(1.3, 2.0 * lslope)) * (len(nzvals) - 1) / 4.0
-        return chance(need, level, mu + nudge, sd)
-    s = smooth(d)
-    level = statistics.median(s[-3:])
-    total = sum(d)
-    spike = max(d) / total if total else 0.0
-    mu, sd = MU[kind][band(slope_of(s))]
-    # Older games (up to the 60-day ceiling) sustain growth better.
-    mu += max(-0.25, min(0.25, 0.01 * (age - 30)))
-    if spike >= 0.35:
-        mu -= 1.2
-    elif spike >= 0.25:
-        mu -= 0.3
-    return chance(need, level, mu + nudge, sd)
+    if not d:
+        return None, None
+    s = med3(d)
+    k = next((i for i, v in enumerate(s) if v > 0), None)
+    if k is None:
+        return None, None
+    tail = s[k:]
+    need = (100000 - g["visits"]) / 30.0
+    tie = (1 + g["favorites"] / max(1, g["visits"])) * \
+        (1 + min(g["avg_session_min"], 30.0) / 300.0)
+    if len(tail) >= 7:
+        if max(d) / max(1, sum(d) / len(d)) > SPIKE_GATE:
+            return None, None
+        h = len(tail) // 2
+        wk = math.log(max(1.0, median(tail[h:])) /
+                      max(1.0, median(tail[:h]))) / (len(tail) / 2.0)
+        wk = max(0.0, min(GROW_CAP, wk))
+        mult = min(math.exp(wk * 15.0), MULT_CAP)
+        return median(s[-3:]) * mult / need * tie, None
+    lvl = max(d[-1], median(s[-3:]))
+    if lvl / need < LAUNCH_MIN:
+        return None, None
+    return None, lvl / need * LAUNCH_MULT * tie
 
 
-def rank(snapshot):
-    games = snapshot["games"]
-    first = sum(g["daily_visits"][0] for g in games if g["daily_visits"])
-    last = sum(g["daily_visits"][-1] for g in games if g["daily_visits"])
-    kind = kind_of((last - first) / first if first else 0.0)
-    scored = []
-    for g in games:
-        p = score_game(g, kind)
-        if p >= BAR[kind]:
-            scored.append((-p, g["id"]))
-    scored.sort()
-    return [gid for _, gid in scored[:CAP[kind]]]
+def rank(data):
+    gs = data["games"]
+    first = sum(g["daily_visits"][0] for g in gs if g["daily_visits"])
+    last = sum(g["daily_visits"][-1] for g in gs if g["daily_visits"])
+    drift = (last - first) / max(1, first)
+    if drift < DRIFT_EMPTY:
+        return []
+    if drift < 0.30:
+        cap, thr = 3, 1.2
+    elif drift < 0.70:
+        cap, thr = 5, 1.0
+    else:
+        cap, thr = 10, 1.0
+    steady, launch = [], []
+    for g in gs:
+        if g["visits"] >= 25000 or g["days_since_release"] > AGE_MAX:
+            continue
+        c, l = scores(g)
+        if c is not None and c >= thr:
+            steady.append((c, g["id"]))
+        elif l is not None and l >= T_LAUNCH:
+            launch.append((l, g["id"]))
+    steady.sort(key=lambda t: (-t[0], t[1]))
+    launch.sort(key=lambda t: (-t[0], t[1]))
+    picks = [i for _, i in steady[:cap]]
+    if drift >= 0.30 and len(picks) < cap:
+        picks += [i for _, i in launch[:min(MAX_LAUNCH, cap - len(picks))]]
+    return picks
 
 
 def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    for name in sorted(os.listdir(IN_DIR)):
+    os.makedirs("/output", exist_ok=True)
+    for name in sorted(os.listdir("/input")):
         if not name.endswith(".in"):
             continue
-        with open(os.path.join(IN_DIR, name), encoding="utf-8") as f:
-            snapshot = json.load(f)
-        picks = rank(snapshot)
-        out = os.path.join(OUT_DIR, name[:-3] + ".out")
-        with open(out, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"ranked": picks}))
+        with open(os.path.join("/input", name)) as f:
+            data = json.load(f)
+        with open(os.path.join("/output", name[:-3] + ".out"), "w") as f:
+            json.dump({"ranked": rank(data)}, f)
 
 
 if __name__ == "__main__":
